@@ -25,6 +25,45 @@ pub enum FSEvent {
     Other,
 }
 
+/// Scan ~/.claude/debug/ for existing Claude Code sessions
+pub fn discover_active_sessions() -> Vec<(String, PathBuf)> {
+    let debug_dir = dirs::home_dir()
+        .map(|h| h.join(".claude/debug"))
+        .filter(|p| p.exists());
+
+    let debug_dir = match debug_dir {
+        Some(dir) => dir,
+        None => {
+            tracing::debug!("Debug directory not found");
+            return Vec::new();
+        }
+    };
+
+    let mut sessions = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(debug_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+
+            // Look for session_*.log files
+            if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
+                if filename.starts_with("session_") && filename.ends_with(".log") {
+                    // Extract session ID from filename: session_<uuid>.log
+                    if let Some(session_id) = filename
+                        .strip_prefix("session_")
+                        .and_then(|s| s.strip_suffix(".log"))
+                    {
+                        tracing::info!("Discovered existing session: {}", session_id);
+                        sessions.push((session_id.to_string(), path));
+                    }
+                }
+            }
+        }
+    }
+
+    sessions
+}
+
 /// Filesystem watcher using macOS FSEvents API
 pub struct FilesystemWatcher {
     _watcher: RecommendedWatcher,

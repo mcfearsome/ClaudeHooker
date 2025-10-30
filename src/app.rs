@@ -2,7 +2,7 @@ use crate::filesystem::{FSEvent, log_parser::LogEvent};
 use crate::hooks::{ClaudeHookerConfig, HookId, HookRegistry, HookType, SessionId, SettingsModifier};
 use crate::terminal::{TerminalContext, TerminalDetector};
 use iced::{
-    widget::{checkbox, column, container, row, scrollable, text},
+    widget::{button, checkbox, column, container, row, scrollable, text},
     Application, Command, Element, Subscription, Theme,
 };
 use std::collections::{HashMap, VecDeque};
@@ -18,6 +18,8 @@ pub struct ClaudeHookerApp {
     active_sessions: HashMap<SessionId, PathBuf>,
     session_positions: HashMap<SessionId, u64>,
     active_terminal: Option<TerminalContext>,
+    last_project_context: Option<TerminalContext>, // Persists when focus leaves terminal
+    selected_event: Option<HookEvent>, // For log viewing
 }
 
 /// Hook execution event for display
@@ -38,6 +40,8 @@ pub enum Message {
     FileSystemEvent(FSEvent),
     ToggleHook(HookId),
     TerminalChanged(Option<TerminalContext>),
+    EventClicked(HookEvent),
+    CloseEventDetails,
     Tick,
 }
 
@@ -50,15 +54,25 @@ impl Application for ClaudeHookerApp {
     fn new(_flags: ()) -> (Self, Command<Message>) {
         tracing::info!("Initializing ClaudeHooker application");
 
+        // Discover existing Claude Code sessions
+        let existing_sessions = crate::filesystem::discover_active_sessions();
+        let mut active_sessions = HashMap::new();
+
+        for (session_id, path) in existing_sessions {
+            active_sessions.insert(SessionId(session_id), path);
+        }
+
         let app = Self {
             hook_registry: HookRegistry::default(),
             config: ClaudeHookerConfig::default(),
             loading: true,
             error: None,
             recent_events: VecDeque::with_capacity(100),
-            active_sessions: HashMap::new(),
+            active_sessions,
             session_positions: HashMap::new(),
             active_terminal: None,
+            last_project_context: None,
+            selected_event: None,
         };
 
         // Load hooks and config asynchronously
@@ -212,8 +226,21 @@ impl Application for ClaudeHookerApp {
                             tracing::info!("Claude Code project detected at {:?}", dir);
                         }
                     }
+
+                    // Update last known project context
+                    self.last_project_context = Some(ctx.clone());
                 }
+                // Update active terminal (may be None if focus left terminal)
                 self.active_terminal = terminal_ctx;
+            }
+
+            Message::EventClicked(event) => {
+                tracing::info!("Event clicked: {:?} / {}", event.hook_type, event.trigger);
+                self.selected_event = Some(event);
+            }
+
+            Message::CloseEventDetails => {
+                self.selected_event = None;
             }
 
             Message::Tick => {
@@ -253,6 +280,11 @@ impl Application for ClaudeHookerApp {
             .center_x()
             .center_y()
             .into();
+        }
+
+        // If event is selected, show event details view
+        if let Some(ref event) = self.selected_event {
+            return self.render_event_details(event);
         }
 
         // Main UI: Display hooks by type with recent activity
@@ -408,8 +440,20 @@ impl ClaudeHookerApp {
 
     /// Render active terminal information
     fn render_active_terminal(&self) -> Element<'_, Message> {
-        if let Some(ref terminal) = self.active_terminal {
-            let terminal_info = text(format!("📱 Terminal: {}", terminal.app_name)).size(16);
+        // Use active terminal if present, otherwise show last known project
+        let display_context = self.active_terminal.as_ref()
+            .or(self.last_project_context.as_ref());
+
+        if let Some(terminal) = display_context {
+            let is_active = self.active_terminal.is_some();
+            let status_marker = if is_active { "🟢" } else { "🔵" };
+
+            let terminal_info = text(format!(
+                "{} Terminal: {} {}",
+                status_marker,
+                terminal.app_name,
+                if is_active { "(active)" } else { "(last seen)" }
+            )).size(16);
 
             let project_info = if let Some(ref dir) = terminal.working_directory {
                 let has_project = TerminalDetector::has_claude_project(dir);
@@ -418,7 +462,7 @@ impl ClaudeHookerApp {
                 if has_project {
                     text(format!("📁 Project: {} ✅", dir_str)).size(14)
                 } else {
-                    text(format!("📁 Directory: {} (no .claude)", dir_str)).size(14)
+                    text(format!("📁 Directory: {}", dir_str)).size(14)
                 }
             } else {
                 text("📁 Working directory: Unknown").size(14)
@@ -445,6 +489,102 @@ impl ClaudeHookerApp {
         }
     }
 
+    /// Render event details view (full screen)
+    fn render_event_details(&self, event: &HookEvent) -> Element<'_, Message> {
+        // Get log file path for this session
+        let log_path = self.active_sessions.get(&event.session_id);
+
+        // Extract hook output from debug log
+        let log_output = log_path
+            .and_then(|path| self.extract_hook_output(path, event))
+            .unwrap_or_else(|| "Log output not available".to_string());
+
+        container(
+            column![
+                // Header with close button
+                container(
+                    row![
+                        button(text("← Back").size(16))
+                            .on_press(Message::CloseEventDetails),
+                        text(format!("Hook Execution Details - {}", event.hook_type.display_name()))
+                            .size(24),
+                    ]
+                    .spacing(20)
+                )
+                .padding(20),
+
+                // Event metadata
+                container(
+                    column![
+                        text(format!("🕐 Timestamp: {}", event.timestamp.format("%Y-%m-%d %H:%M:%S"))).size(14),
+                        text(format!("🔧 Trigger: {}", event.trigger)).size(14),
+                        text(format!("📊 Hooks Executed: {}", event.count)).size(14),
+                        text(format!("📝 Session: {}", event.session_id.0)).size(12),
+                    ]
+                    .spacing(5)
+                )
+                .padding(20),
+
+                // Log output section
+                container(
+                    column![
+                        text("Hook Output:").size(18),
+                        scrollable(
+                            container(
+                                text(log_output).size(12)
+                            )
+                            .padding(10)
+                        )
+                    ]
+                    .spacing(10)
+                )
+                .padding(20),
+            ]
+            .spacing(0)
+        )
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .into()
+    }
+
+    /// Extract hook output from debug log file
+    fn extract_hook_output(&self, log_path: &PathBuf, event: &HookEvent) -> Option<String> {
+        use std::fs::File;
+        use std::io::{BufRead, BufReader};
+
+        let file = File::open(log_path).ok()?;
+        let reader = BufReader::new(file);
+
+        let mut output_lines = Vec::new();
+        let mut in_hook_section = false;
+        let target_hook_type = event.hook_type.as_str();
+
+        for line in reader.lines().flatten() {
+            // Look for hook execution start
+            if line.contains("Executing") && line.contains(target_hook_type) {
+                in_hook_section = true;
+                output_lines.push(line.clone());
+                continue;
+            }
+
+            // Collect lines while in hook section
+            if in_hook_section {
+                output_lines.push(line.clone());
+
+                // Stop at next hook or end marker
+                if line.contains("Hook finished") || line.contains("Executing") {
+                    break;
+                }
+            }
+        }
+
+        if output_lines.is_empty() {
+            Some("No output captured for this hook execution".to_string())
+        } else {
+            Some(output_lines.join("\n"))
+        }
+    }
+
     /// Render recent hook execution activity
     fn render_recent_activity(&self) -> Element<'_, Message> {
         if self.recent_events.is_empty() {
@@ -465,14 +605,15 @@ impl ClaudeHookerApp {
                 .iter()
                 .take(10)
                 .map(|event| {
-                    text(format!(
+                    button(text(format!(
                         "🔹 {} - {} triggered by {} ({} hooks)",
                         event.timestamp.format("%H:%M:%S"),
                         event.hook_type.display_name(),
                         event.trigger,
                         event.count
                     ))
-                    .size(14)
+                    .size(14))
+                    .on_press(Message::EventClicked(event.clone()))
                     .into()
                 })
                 .collect::<Vec<_>>()
@@ -578,12 +719,12 @@ fn terminal_detection() -> Subscription<Message> {
     use iced::subscription;
 
     struct TerminalState {
-        last_terminal: Option<String>,
+        last_context: Option<(String, Option<PathBuf>)>,
     }
 
     subscription::unfold(
         std::any::TypeId::of::<TerminalState>(),
-        TerminalState { last_terminal: None },
+        TerminalState { last_context: None },
         |mut state| async move {
             // Poll for terminal changes every 2 seconds
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
@@ -591,12 +732,13 @@ fn terminal_detection() -> Subscription<Message> {
             // Detect active terminal
             let terminal_ctx = TerminalDetector::detect_active_terminal();
 
-            // Check if terminal changed
-            let terminal_name = terminal_ctx.as_ref().map(|t| t.app_name.clone());
-            let changed = terminal_name != state.last_terminal;
+            // Check if terminal context changed (app name OR working directory)
+            let current_context = terminal_ctx.as_ref()
+                .map(|t| (t.app_name.clone(), t.working_directory.clone()));
+            let changed = current_context != state.last_context;
 
             if changed {
-                state.last_terminal = terminal_name;
+                state.last_context = current_context;
                 (Message::TerminalChanged(terminal_ctx), state)
             } else {
                 (Message::Tick, state)

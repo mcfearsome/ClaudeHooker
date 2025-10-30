@@ -12,9 +12,9 @@ lazy_static! {
     .unwrap();
 
     /// Regex to match number of hooks matched
-    /// Example: "[DEBUG] Matched 3 unique hooks for query "Write""
+    /// Example: "[DEBUG] Matched 3 unique hooks for query "Write" (3 before deduplication)"
     static ref HOOKS_MATCHED_RE: Regex = Regex::new(
-        r#"\[DEBUG\] Matched (\d+) unique hooks for query "([^"]+)""#
+        r#"\[DEBUG\] Matched (\d+) unique hooks for query "([^"]+)"(?: \(\d+ before deduplication\))?"#
     )
     .unwrap();
 

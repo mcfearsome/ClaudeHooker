@@ -1,0 +1,11 @@
+This is a test file to trigger PostToolUse hooks.
+
+When this file is created with the Write tool, it should trigger:
+- lint-changed hook
+- typecheck-changed hook
+- check-any-changed hook
+- test-changed hook
+
+ClaudeHooker should detect these hook executions and display them in the "Recent Activity" panel.
+
+Test timestamp: 2024-10-29 22:41:00

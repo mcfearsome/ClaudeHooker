@@ -11,6 +11,7 @@ pub struct ClaudeHookerApp {
     error: Option<String>,
     recent_events: VecDeque<HookEvent>,
     active_sessions: HashMap<SessionId, PathBuf>,
+    session_positions: HashMap<SessionId, u64>,
 }
 
 /// Hook execution event for display
@@ -46,6 +47,7 @@ impl Application for ClaudeHookerApp {
             error: None,
             recent_events: VecDeque::with_capacity(100),
             active_sessions: HashMap::new(),
+            session_positions: HashMap::new(),
         };
 
         // Load hooks asynchronously
@@ -199,12 +201,16 @@ impl Application for ClaudeHookerApp {
 
 impl ClaudeHookerApp {
     /// Parse debug log file and track hook execution events
+    ///
+    /// Efficiently reads only new lines since last parse using file position tracking
     fn parse_and_track_hooks(&mut self, session_id: &str, path: &PathBuf) {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
         use std::fs::File;
 
-        // Open and read the log file
-        let file = match File::open(path) {
+        let session = SessionId(session_id.to_string());
+
+        // Open log file
+        let mut file = match File::open(path) {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!("Failed to open log file {:?}: {}", path, e);
@@ -212,23 +218,40 @@ impl ClaudeHookerApp {
             }
         };
 
-        let reader = BufReader::new(file);
-        let session = SessionId(session_id.to_string());
+        // Get file size
+        let file_size = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => return,
+        };
 
-        // Parse recent lines (last 50) for hook events
+        // Get last read position for this session
+        let last_pos = self.session_positions.get(&session).copied().unwrap_or(0);
+
+        // If first time reading this file, read last 8KB instead of entire file
+        let start_pos = if last_pos == 0 {
+            file_size.saturating_sub(8192) // Read last ~8KB (roughly 100 lines)
+        } else {
+            last_pos // Read from where we left off
+        };
+
+        // Seek to start position
+        if file.seek(SeekFrom::Start(start_pos)).is_err() {
+            return;
+        }
+
+        let reader = BufReader::new(file);
         let lines: Vec<String> = reader
             .lines()
             .map_while(Result::ok)
-            .collect::<VecDeque<_>>()
-            .into_iter()
-            .rev()
-            .take(50)
             .collect();
+
+        // Update position for next read
+        self.session_positions.insert(session.clone(), file_size);
 
         // Track if we found a hook trigger followed by match count
         let mut pending_trigger: Option<(HookType, String)> = None;
 
-        for line in lines.iter().rev() {
+        for line in &lines {
             if let Some(log_event) = crate::filesystem::log_parser::parse_log_line(line, &session) {
                 match log_event {
                     LogEvent::HookTriggered { hook_type, trigger } => {
@@ -247,8 +270,8 @@ impl ClaudeHookerApp {
                                     timestamp: chrono::Utc::now(),
                                 };
 
-                                tracing::debug!(
-                                    "Hook execution detected: {:?} triggered by {} ({} hooks)",
+                                tracing::info!(
+                                    "Hook execution: {:?} triggered by '{}' ({} hooks)",
                                     hook_type,
                                     trigger,
                                     count

@@ -1,7 +1,7 @@
 pub mod log_parser;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
@@ -99,6 +99,14 @@ impl FilesystemWatcher {
         }
     }
 
+    /// Extract session ID from debug log file path
+    fn extract_session_id(path: &Path) -> String {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string()
+    }
+
     /// Process a notify event into our FSEvent type
     fn process_event(event: Event) -> FSEvent {
         let path = event.paths.first().cloned().unwrap_or_default();
@@ -106,12 +114,7 @@ impl FilesystemWatcher {
         match event.kind {
             EventKind::Create(_) => {
                 if path.extension().is_some_and(|ext| ext == "txt") {
-                    let session_id = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-
+                    let session_id = Self::extract_session_id(&path);
                     debug!("New debug log detected: {} at {:?}", session_id, path);
                     FSEvent::NewDebugLog { session_id, path }
                 } else {
@@ -124,12 +127,7 @@ impl FilesystemWatcher {
                     debug!("Settings file modified: {:?}", path);
                     FSEvent::SettingsChanged { path }
                 } else if path.extension().is_some_and(|ext| ext == "txt") {
-                    let session_id = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-
+                    let session_id = Self::extract_session_id(&path);
                     FSEvent::DebugLogModified { session_id, path }
                 } else {
                     FSEvent::Other

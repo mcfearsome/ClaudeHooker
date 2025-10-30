@@ -19,21 +19,20 @@ ClaudeHooker provides real-time visibility into Claude Code hook execution with 
 - 📝 **Execution History**: Search and filter hook execution logs (coming in Week 2)
 - 🔐 **Audit Logging**: Track all configuration changes (coming in Week 5)
 
-### Current Status: Week 3 Complete ✅
+### Current Status: Week 3+ Complete ✅
 
 **What's Working Now**:
 - ✅ Real-time hook execution monitoring (FSEvents, ~1ms latency)
-- ✅ Recent activity panel (last 10 executions with timestamps)
+- ✅ Recent activity panel with clickable log viewing
 - ✅ Enable/disable hooks with checkbox toggles
 - ✅ Modifies settings.json with atomic backups
-- ✅ Performance optimized (1000x improvement)
+- ✅ Terminal detection (Warp, iTerm2, Terminal.app)
+- ✅ Context persistence (remembers last project when unfocused)
+- ✅ Enhanced project detection (CLAUDE.md, AGENTS.md, .git, language files)
+- ✅ Session discovery (finds all active Claude Code sessions)
+- ✅ **Project-Local Hooks** (NEW! - see below)
 
 **⚠️ Important**: Hook changes require Claude Code restart to take effect. See [LIMITATIONS.md](./LIMITATIONS.md)
-
-**Coming Next (Week 4)**:
-- ⏳ Terminal detection with Accessibility API
-- ⏳ Multi-project support
-- ⏳ Auto-switch to active project
 
 ## Screenshots
 
@@ -48,6 +47,67 @@ Shows hook registry loaded from your settings.json:
 
 </details>
 
+## Project-Local Hooks 🆕
+
+### What Are Project-Local Hooks?
+
+Create hooks that **only run in specific projects** - perfect for:
+- Project-specific linting/testing
+- Custom build validations
+- Team-shared automation
+- Per-project workflow customization
+
+### Quick Setup
+
+```bash
+# 1. Install the dispatcher (one-time setup)
+./install-project-hooks.sh
+
+# 2. Restart Claude Code to pick up changes
+
+# 3. Create project-local hooks
+mkdir -p .claude/hooks
+cat > .claude/hooks/session-start.sh << 'EOF'
+#!/bin/bash
+echo "🎯 Welcome to My Project!"
+EOF
+chmod +x .claude/hooks/session-start.sh
+
+# 4. Project hook runs automatically when Claude Code starts in this project!
+```
+
+### How It Works
+
+1. **Global Dispatcher**: Installed in `~/.claude/settings.json` (SessionStart hook)
+2. **Project Detection**: Checks for `.claude/hooks/` in current working directory
+3. **Hook Execution**: Runs project-specific hooks if found
+4. **Version Control**: Project hooks are checked into git
+
+### Available Hook Types
+
+Create any of these in your project's `.claude/hooks/`:
+- `session-start.sh` - When Claude Code starts
+- `pre-tool-use.sh` - Before tools execute
+- `post-tool-use.sh` - After tools execute
+- `stop.sh` - When Claude stops
+- `user-prompt-submit.sh` - When user submits prompts
+
+### Example: Project-Specific Testing
+
+```bash
+# .claude/hooks/post-tool-use.sh
+#!/bin/bash
+if [[ "$CLAUDE_TOOL" == "Write" ]] || [[ "$CLAUDE_TOOL" == "Edit" ]]; then
+    cargo test --quiet
+fi
+```
+
+**Documentation**: See `.claude/README.md` in any project for more details
+
+**Uninstall**: Run `./uninstall-project-hooks.sh` to remove dispatcher
+
+---
+
 ## Installation
 
 ### Prerequisites
@@ -55,6 +115,7 @@ Shows hook registry loaded from your settings.json:
 - macOS 12.0 (Monterey) or later
 - [Rust](https://www.rust-lang.org/tools/install) 1.75+
 - Xcode Command Line Tools: `xcode-select --install`
+- Python 3 (for installer - pre-installed on macOS)
 
 ### From Source
 
@@ -62,6 +123,9 @@ Shows hook registry loaded from your settings.json:
 # Clone repository
 git clone https://github.com/mcfearsome/ClaudeHooker.git
 cd ClaudeHooker
+
+# Install project-local hooks dispatcher (optional but recommended)
+./install-project-hooks.sh
 
 # Build and run
 cargo run --release

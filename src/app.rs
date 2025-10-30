@@ -20,6 +20,8 @@ pub struct ClaudeHookerApp {
     active_terminal: Option<TerminalContext>,
     last_project_context: Option<TerminalContext>, // Persists when focus leaves terminal
     selected_event: Option<HookEvent>, // For log viewing
+    dispatcher_installed: bool, // Whether project-local hooks dispatcher is set up
+    show_installer_prompt: bool, // Whether to show installer UI
 }
 
 /// Hook execution event for display
@@ -42,6 +44,9 @@ pub enum Message {
     TerminalChanged(Option<TerminalContext>),
     EventClicked(HookEvent),
     CloseEventDetails,
+    InstallDispatcher,
+    DispatcherInstallResult(Result<String, String>),
+    DismissInstallerPrompt,
     Tick,
 }
 
@@ -62,6 +67,9 @@ impl Application for ClaudeHookerApp {
             active_sessions.insert(SessionId(session_id), path);
         }
 
+        // Check if project-local hooks dispatcher is installed
+        let dispatcher_installed = Self::is_dispatcher_installed();
+
         let app = Self {
             hook_registry: HookRegistry::default(),
             config: ClaudeHookerConfig::default(),
@@ -73,6 +81,8 @@ impl Application for ClaudeHookerApp {
             active_terminal: None,
             last_project_context: None,
             selected_event: None,
+            dispatcher_installed,
+            show_installer_prompt: !dispatcher_installed, // Show prompt if not installed
         };
 
         // Load hooks and config asynchronously
@@ -243,6 +253,39 @@ impl Application for ClaudeHookerApp {
                 self.selected_event = None;
             }
 
+            Message::InstallDispatcher => {
+                tracing::info!("Installing project-local hooks dispatcher...");
+
+                // Run installation asynchronously
+                return Command::perform(
+                    async {
+                        Self::install_dispatcher()
+                            .map(|_| "Dispatcher installed successfully! Restart Claude Code to activate.".to_string())
+                            .map_err(|e| format!("Installation failed: {}", e))
+                    },
+                    Message::DispatcherInstallResult,
+                );
+            }
+
+            Message::DispatcherInstallResult(result) => {
+                match result {
+                    Ok(msg) => {
+                        tracing::info!("Dispatcher installation successful");
+                        self.dispatcher_installed = true;
+                        self.show_installer_prompt = false;
+                        self.error = Some(msg); // Show success message in error area temporarily
+                    }
+                    Err(err) => {
+                        tracing::error!("Dispatcher installation failed: {}", err);
+                        self.error = Some(format!("❌ Installation failed: {}", err));
+                    }
+                }
+            }
+
+            Message::DismissInstallerPrompt => {
+                self.show_installer_prompt = false;
+            }
+
             Message::Tick => {
                 // Periodic terminal detection happens in subscription
             }
@@ -287,8 +330,29 @@ impl Application for ClaudeHookerApp {
             return self.render_event_details(event);
         }
 
+        // Installer prompt banner (if needed)
+        let installer_prompt = if self.show_installer_prompt {
+            Some(
+                container(
+                    row![
+                        text("💡 Project-Local Hooks Available!").size(16),
+                        text("Install dispatcher to enable per-project hooks").size(14),
+                        button(text("Install").size(14))
+                            .on_press(Message::InstallDispatcher),
+                        button(text("Dismiss").size(14))
+                            .on_press(Message::DismissInstallerPrompt),
+                    ]
+                    .spacing(15)
+                )
+                .padding(15)
+                .style(iced::theme::Container::Box)
+            )
+        } else {
+            None
+        };
+
         // Main UI: Display hooks by type with recent activity
-        let content = column![
+        let mut content_items = vec![
             // Header
             container(
                 row![
@@ -302,15 +366,26 @@ impl Application for ClaudeHookerApp {
                 ]
                 .spacing(10)
             )
-            .padding(20),
+            .padding(20)
+            .into(),
+        ];
 
+        // Add installer prompt if needed
+        if let Some(prompt) = installer_prompt {
+            content_items.push(prompt.into());
+        }
+
+        // Add remaining UI sections
+        content_items.extend(vec![
             // Active terminal section
             container(self.render_active_terminal())
-                .padding(20),
+                .padding(20)
+                .into(),
 
             // Recent activity section
             container(self.render_recent_activity())
-                .padding(20),
+                .padding(20)
+                .into(),
 
             // Hook list
             scrollable(
@@ -323,8 +398,10 @@ impl Application for ClaudeHookerApp {
                 .spacing(20)
                 .padding(20)
             )
-        ]
-        .spacing(0);
+            .into(),
+        ]);
+
+        let content = column(content_items).spacing(0);
 
         container(content)
             .width(iced::Length::Fill)
@@ -548,6 +625,13 @@ impl ClaudeHookerApp {
     }
 
     /// Extract hook output from debug log file
+    ///
+    /// Searches for log lines around the hook execution timestamp
+    /// and extracts relevant context including:
+    /// - Hook trigger detection
+    /// - Matched hooks count
+    /// - Hook execution calls
+    /// - Command output (if available)
     fn extract_hook_output(&self, log_path: &PathBuf, event: &HookEvent) -> Option<String> {
         use std::fs::File;
         use std::io::{BufRead, BufReader};
@@ -556,32 +640,74 @@ impl ClaudeHookerApp {
         let reader = BufReader::new(file);
 
         let mut output_lines = Vec::new();
-        let mut in_hook_section = false;
+        let mut found_relevant = false;
+
         let target_hook_type = event.hook_type.as_str();
+        let target_trigger = &event.trigger;
+        let timestamp_str = event.timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
 
+        // Extract lines around the event timestamp
         for line in reader.lines().flatten() {
-            // Look for hook execution start
-            if line.contains("Executing") && line.contains(target_hook_type) {
-                in_hook_section = true;
-                output_lines.push(line.clone());
-                continue;
-            }
+            // Look for lines related to this hook type and trigger
+            let is_relevant = line.contains(target_hook_type)
+                || line.contains(target_trigger)
+                || (found_relevant && (
+                    line.contains("[DEBUG]")
+                    || line.contains("[INFO]")
+                    || line.contains("Running command:")
+                    || line.contains("Hook output:")
+                    || line.contains("Success")
+                    || line.contains("Error")
+                ));
 
-            // Collect lines while in hook section
-            if in_hook_section {
+            if is_relevant {
+                found_relevant = true;
                 output_lines.push(line.clone());
 
-                // Stop at next hook or end marker
-                if line.contains("Hook finished") || line.contains("Executing") {
+                // Stop after we've collected enough context (50 lines)
+                if output_lines.len() > 50 {
                     break;
                 }
+            } else if found_relevant {
+                // We've moved past the relevant section
+                break;
             }
         }
 
         if output_lines.is_empty() {
-            Some("No output captured for this hook execution".to_string())
+            Some(format!(
+                "No detailed output available for this hook execution.\n\n\
+                Debug Log: {:?}\n\
+                Hook Type: {}\n\
+                Trigger: {}\n\
+                Timestamp: {}\n\
+                Hooks Executed: {}\n\n\
+                💡 Tip: Enable DEBUG logging in Claude Code to see more details:\n\
+                   Set RUST_LOG=debug in Claude Code's environment",
+                log_path.file_name().unwrap_or_default(),
+                event.hook_type.display_name(),
+                event.trigger,
+                timestamp_str,
+                event.count
+            ))
         } else {
-            Some(output_lines.join("\n"))
+            let header = format!(
+                "📋 Hook Execution Log\n\
+                ═══════════════════════════════════════\n\
+                Hook Type: {}\n\
+                Trigger: {}\n\
+                Timestamp: {}\n\
+                Hooks Executed: {}\n\
+                Log File: {:?}\n\
+                ═══════════════════════════════════════\n\n",
+                event.hook_type.display_name(),
+                event.trigger,
+                timestamp_str,
+                event.count,
+                log_path.file_name().unwrap_or_default()
+            );
+
+            Some(format!("{}{}", header, output_lines.join("\n")))
         }
     }
 
@@ -670,6 +796,161 @@ impl ClaudeHookerApp {
         )
         .padding(10)
         .into()
+    }
+
+    /// Check if project-local hooks dispatcher is installed
+    fn is_dispatcher_installed() -> bool {
+        let home = match dirs::home_dir() {
+            Some(h) => h,
+            None => return false,
+        };
+
+        let dispatcher_path = home.join(".claude/hooks/project-hook-dispatcher.sh");
+        let settings_path = home.join(".claude/settings.json");
+
+        // Check if dispatcher script exists
+        if !dispatcher_path.exists() {
+            return false;
+        }
+
+        // Check if settings.json has the dispatcher hook
+        if let Ok(contents) = std::fs::read_to_string(&settings_path) {
+            contents.contains("project-hook-dispatcher.sh")
+        } else {
+            false
+        }
+    }
+
+    /// Install project-local hooks dispatcher
+    fn install_dispatcher() -> anyhow::Result<()> {
+        use std::fs;
+        use std::io::Write;
+
+        let home = dirs::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+
+        let hooks_dir = home.join(".claude/hooks");
+        let dispatcher_path = hooks_dir.join("project-hook-dispatcher.sh");
+        let settings_path = home.join(".claude/settings.json");
+
+        // Create hooks directory
+        fs::create_dir_all(&hooks_dir)?;
+
+        // Write dispatcher script
+        let dispatcher_content = r#"#!/bin/bash
+# Project-Local Hook Dispatcher
+# Automatically installed by ClaudeHooker
+
+HOOK_TYPE="${1:-session-start}"
+PROJECT_HOOKS_DIR="$PWD/.claude/hooks"
+
+# Check if project has local hooks directory
+if [[ ! -d "$PROJECT_HOOKS_DIR" ]]; then
+    exit 0
+fi
+
+# Look for hook file matching the type
+HOOK_FILE="$PROJECT_HOOKS_DIR/${HOOK_TYPE}.sh"
+
+if [[ -f "$HOOK_FILE" && -x "$HOOK_FILE" ]]; then
+    echo "🔹 Running project-local hook: $HOOK_FILE"
+    "$HOOK_FILE"
+fi
+"#;
+
+        let mut file = fs::File::create(&dispatcher_path)?;
+        file.write_all(dispatcher_content.as_bytes())?;
+
+        // Make executable
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&dispatcher_path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&dispatcher_path, perms)?;
+        }
+
+        // Update settings.json
+        let settings_content = fs::read_to_string(&settings_path)?;
+        let mut settings: serde_json::Value = serde_json::from_str(&settings_content)?;
+
+        // Ensure hooks section exists
+        if settings.get("hooks").is_none() {
+            settings["hooks"] = serde_json::json!({});
+        }
+
+        // Install dispatcher for ALL hook types
+        let hook_types = vec![
+            ("SessionStart", "session-start"),
+            ("UserPromptSubmit", "user-prompt-submit"),
+            ("PreToolUse", "pre-tool-use"),
+            ("PostToolUse", "post-tool-use"),
+            ("Stop", "stop"),
+            ("SubagentStop", "subagent-stop"),
+        ];
+
+        let mut any_installed = false;
+
+        for (hook_type, script_arg) in hook_types {
+            // Ensure hook type array exists
+            if settings["hooks"].get(hook_type).is_none() {
+                settings["hooks"][hook_type] = serde_json::json!([]);
+            }
+
+            // Check if dispatcher already exists for this hook type
+            let dispatcher_cmd = format!("~/.claude/hooks/project-hook-dispatcher.sh {}", script_arg);
+
+            let already_exists = settings["hooks"][hook_type]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().any(|matcher| {
+                        matcher.get("hooks")
+                            .and_then(|h| h.as_array())
+                            .map(|hooks| {
+                                hooks.iter().any(|hook| {
+                                    hook.get("command")
+                                        .and_then(|c| c.as_str())
+                                        .map(|cmd| cmd == dispatcher_cmd)
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(false)
+                    }).then_some(())
+                })
+                .is_some();
+
+            if !already_exists {
+                // Add dispatcher hook for this type
+                let dispatcher_hook = serde_json::json!({
+                    "matcher": "*",
+                    "hooks": [{
+                        "type": "command",
+                        "command": dispatcher_cmd
+                    }]
+                });
+
+                settings["hooks"][hook_type]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(dispatcher_hook);
+
+                any_installed = true;
+                tracing::info!("Added {} dispatcher", hook_type);
+            }
+        }
+
+        // Write updated settings if any changes were made
+        if any_installed {
+            let backup_path = settings_path.with_extension("json.backup");
+            fs::copy(&settings_path, &backup_path)?;
+
+            let updated_content = serde_json::to_string_pretty(&settings)?;
+            fs::write(&settings_path, updated_content)?;
+
+            tracing::info!("Settings updated with project hook dispatchers");
+        }
+
+        Ok(())
     }
 }
 

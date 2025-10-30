@@ -4,6 +4,15 @@
 **Milestone**: Week 3 - Enable/Disable Functionality
 **Status**: ✅ Successfully Completed
 
+## ⚠️ Important Limitation
+
+**Hook changes require Claude Code restart** to take effect. ClaudeHooker modifies `~/.claude/settings.json` correctly, but Claude Code only loads this file at startup. After toggling a hook:
+1. ClaudeHooker updates settings.json (with atomic backup)
+2. ClaudeHooker UI reflects the change immediately
+3. **You must restart Claude Code** for the change to affect hook execution
+
+This is a Claude Code architectural limitation, not a ClaudeHooker bug.
+
 ---
 
 ## What Was Built

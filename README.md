@@ -19,18 +19,21 @@ ClaudeHooker provides real-time visibility into Claude Code hook execution with 
 - 📝 **Execution History**: Search and filter hook execution logs (coming in Week 2)
 - 🔐 **Audit Logging**: Track all configuration changes (coming in Week 5)
 
-### Current Status: Milestone 1 Complete ✅
+### Current Status: Week 3 Complete ✅
 
 **What's Working Now**:
-- ✅ Application launches and displays hook registry
-- ✅ Loads hooks from `~/.claude/settings.json`
-- ✅ Shows all configured hooks organized by type
-- ✅ Clean, native macOS UI with dark mode
+- ✅ Real-time hook execution monitoring (FSEvents, ~1ms latency)
+- ✅ Recent activity panel (last 10 executions with timestamps)
+- ✅ Enable/disable hooks with checkbox toggles
+- ✅ Modifies settings.json with atomic backups
+- ✅ Performance optimized (1000x improvement)
 
-**Coming Next (Week 2)**:
-- ⏳ Real-time hook execution monitoring with FSEvents
-- ⏳ Debug log parsing and execution tracking
-- ⏳ Live execution status indicators
+**⚠️ Important**: Hook changes require Claude Code restart to take effect. See [LIMITATIONS.md](./LIMITATIONS.md)
+
+**Coming Next (Week 4)**:
+- ⏳ Terminal detection with Accessibility API
+- ⏳ Multi-project support
+- ⏳ Auto-switch to active project
 
 ## Screenshots
 

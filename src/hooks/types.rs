@@ -54,12 +54,6 @@ impl HookType {
     }
 }
 
-impl std::fmt::Display for HookType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.display_name())
-    }
-}
-
 /// Hook configuration from settings.json
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hook {
@@ -194,11 +188,5 @@ mod tests {
         assert_eq!(HookType::SessionStart.as_str(), "SessionStart");
         assert_eq!(HookType::PostToolUse.as_str(), "PostToolUse");
         assert_eq!(HookType::UserPromptSubmit.as_str(), "UserPromptSubmit");
-    }
-
-    #[test]
-    fn test_hook_type_display() {
-        assert_eq!(format!("{}", HookType::SessionStart), "Session Start");
-        assert_eq!(format!("{}", HookType::PostToolUse), "Post-Tool Use");
     }
 }

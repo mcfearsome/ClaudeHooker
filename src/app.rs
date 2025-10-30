@@ -1,5 +1,6 @@
 use crate::filesystem::{FSEvent, log_parser::LogEvent};
 use crate::hooks::{ClaudeHookerConfig, HookId, HookRegistry, HookType, SessionId, SettingsModifier};
+use crate::terminal::{TerminalContext, TerminalDetector};
 use iced::{
     widget::{checkbox, column, container, row, scrollable, text},
     Application, Command, Element, Subscription, Theme,
@@ -16,6 +17,7 @@ pub struct ClaudeHookerApp {
     recent_events: VecDeque<HookEvent>,
     active_sessions: HashMap<SessionId, PathBuf>,
     session_positions: HashMap<SessionId, u64>,
+    active_terminal: Option<TerminalContext>,
 }
 
 /// Hook execution event for display
@@ -35,6 +37,7 @@ pub enum Message {
     ConfigLoaded(Result<ClaudeHookerConfig, String>),
     FileSystemEvent(FSEvent),
     ToggleHook(HookId),
+    TerminalChanged(Option<TerminalContext>),
     Tick,
 }
 
@@ -55,6 +58,7 @@ impl Application for ClaudeHookerApp {
             recent_events: VecDeque::with_capacity(100),
             active_sessions: HashMap::new(),
             session_positions: HashMap::new(),
+            active_terminal: None,
         };
 
         // Load hooks and config asynchronously
@@ -195,8 +199,25 @@ impl Application for ClaudeHookerApp {
                 }
             }
 
+            Message::TerminalChanged(terminal_ctx) => {
+                if let Some(ref ctx) = terminal_ctx {
+                    tracing::info!(
+                        "Terminal changed: {} at {:?}",
+                        ctx.app_name,
+                        ctx.working_directory
+                    );
+
+                    if let Some(ref dir) = ctx.working_directory {
+                        if TerminalDetector::has_claude_project(dir) {
+                            tracing::info!("Claude Code project detected at {:?}", dir);
+                        }
+                    }
+                }
+                self.active_terminal = terminal_ctx;
+            }
+
             Message::Tick => {
-                // Periodic update for any time-based operations
+                // Periodic terminal detection happens in subscription
             }
         }
 
@@ -206,6 +227,7 @@ impl Application for ClaudeHookerApp {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
             filesystem_events(),
+            terminal_detection(),
             iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
         ])
     }
@@ -249,6 +271,10 @@ impl Application for ClaudeHookerApp {
                 .spacing(10)
             )
             .padding(20),
+
+            // Active terminal section
+            container(self.render_active_terminal())
+                .padding(20),
 
             // Recent activity section
             container(self.render_recent_activity())
@@ -380,6 +406,45 @@ impl ClaudeHookerApp {
         }
     }
 
+    /// Render active terminal information
+    fn render_active_terminal(&self) -> Element<'_, Message> {
+        if let Some(ref terminal) = self.active_terminal {
+            let terminal_info = text(format!("📱 Terminal: {}", terminal.app_name)).size(16);
+
+            let project_info = if let Some(ref dir) = terminal.working_directory {
+                let has_project = TerminalDetector::has_claude_project(dir);
+                let dir_str = dir.to_string_lossy();
+
+                if has_project {
+                    text(format!("📁 Project: {} ✅", dir_str)).size(14)
+                } else {
+                    text(format!("📁 Directory: {} (no .claude)", dir_str)).size(14)
+                }
+            } else {
+                text("📁 Working directory: Unknown").size(14)
+            };
+
+            container(
+                column![
+                    text("Active Context").size(20),
+                    terminal_info,
+                    project_info,
+                ]
+                .spacing(5)
+            )
+            .into()
+        } else {
+            container(
+                column![
+                    text("Active Context").size(20),
+                    text("No terminal detected - focus a terminal window").size(14)
+                ]
+                .spacing(5)
+            )
+            .into()
+        }
+    }
+
     /// Render recent hook execution activity
     fn render_recent_activity(&self) -> Element<'_, Message> {
         if self.recent_events.is_empty() {
@@ -504,6 +569,38 @@ fn filesystem_events() -> Subscription<Message> {
             // No events, sleep briefly to avoid busy-wait
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
             (Message::Tick, state)
+        },
+    )
+}
+
+/// Subscription for terminal detection
+fn terminal_detection() -> Subscription<Message> {
+    use iced::subscription;
+
+    struct TerminalState {
+        last_terminal: Option<String>,
+    }
+
+    subscription::unfold(
+        std::any::TypeId::of::<TerminalState>(),
+        TerminalState { last_terminal: None },
+        |mut state| async move {
+            // Poll for terminal changes every 2 seconds
+            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+
+            // Detect active terminal
+            let terminal_ctx = TerminalDetector::detect_active_terminal();
+
+            // Check if terminal changed
+            let terminal_name = terminal_ctx.as_ref().map(|t| t.app_name.clone());
+            let changed = terminal_name != state.last_terminal;
+
+            if changed {
+                state.last_terminal = terminal_name;
+                (Message::TerminalChanged(terminal_ctx), state)
+            } else {
+                (Message::Tick, state)
+            }
         },
     )
 }

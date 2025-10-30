@@ -1,17 +1,34 @@
-use crate::hooks::{HookRegistry, HookType};
-use iced::{widget::{column, container, text, scrollable, row}, Application, Command, Element, Theme};
+use crate::filesystem::{FSEvent, log_parser::LogEvent};
+use crate::hooks::{HookRegistry, HookType, SessionId};
+use iced::{widget::{column, container, text, scrollable, row}, Application, Command, Element, Subscription, Theme};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 
 /// Main application state
 pub struct ClaudeHookerApp {
     hook_registry: HookRegistry,
     loading: bool,
     error: Option<String>,
+    recent_events: VecDeque<HookEvent>,
+    active_sessions: HashMap<SessionId, PathBuf>,
+}
+
+/// Hook execution event for display
+#[derive(Debug, Clone)]
+pub struct HookEvent {
+    pub session_id: SessionId,
+    pub hook_type: HookType,
+    pub trigger: String,
+    pub count: usize,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
 /// Messages that can be sent to update the application
 #[derive(Debug, Clone)]
 pub enum Message {
     HooksLoaded(Result<HookRegistry, String>),
+    FileSystemEvent(FSEvent),
+    Tick,
 }
 
 impl Application for ClaudeHookerApp {
@@ -27,6 +44,8 @@ impl Application for ClaudeHookerApp {
             hook_registry: HookRegistry::default(),
             loading: true,
             error: None,
+            recent_events: VecDeque::with_capacity(100),
+            active_sessions: HashMap::new(),
         };
 
         // Load hooks asynchronously
@@ -65,9 +84,48 @@ impl Application for ClaudeHookerApp {
                     }
                 }
             }
+
+            Message::FileSystemEvent(fs_event) => {
+                match fs_event {
+                    FSEvent::NewDebugLog { session_id, path } => {
+                        tracing::info!("New Claude Code session detected: {}", session_id);
+                        self.active_sessions.insert(SessionId(session_id.clone()), path);
+                    }
+
+                    FSEvent::DebugLogModified { session_id, path } => {
+                        // Parse new log lines for hook events
+                        self.parse_and_track_hooks(&session_id, &path);
+                    }
+
+                    FSEvent::SettingsChanged { path: _ } => {
+                        tracing::info!("Settings changed, reloading hooks");
+                        // Reload hooks asynchronously
+                        return Command::perform(
+                            async {
+                                crate::hooks::parser::load_hooks()
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::HooksLoaded,
+                        );
+                    }
+
+                    FSEvent::Other => {}
+                }
+            }
+
+            Message::Tick => {
+                // Periodic update for any time-based operations
+            }
         }
 
         Command::none()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch(vec![
+            filesystem_events(),
+            iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
+        ])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -93,7 +151,7 @@ impl Application for ClaudeHookerApp {
             .into();
         }
 
-        // Main UI: Display hooks by type
+        // Main UI: Display hooks by type with recent activity
         let content = column![
             // Header
             container(
@@ -109,6 +167,10 @@ impl Application for ClaudeHookerApp {
                 .spacing(10)
             )
             .padding(20),
+
+            // Recent activity section
+            container(self.render_recent_activity())
+                .padding(20),
 
             // Hook list
             scrollable(
@@ -136,6 +198,119 @@ impl Application for ClaudeHookerApp {
 }
 
 impl ClaudeHookerApp {
+    /// Parse debug log file and track hook execution events
+    fn parse_and_track_hooks(&mut self, session_id: &str, path: &PathBuf) {
+        use std::io::{BufRead, BufReader};
+        use std::fs::File;
+
+        // Open and read the log file
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("Failed to open log file {:?}: {}", path, e);
+                return;
+            }
+        };
+
+        let reader = BufReader::new(file);
+        let session = SessionId(session_id.to_string());
+
+        // Parse recent lines (last 50) for hook events
+        let lines: Vec<String> = reader
+            .lines()
+            .map_while(Result::ok)
+            .collect::<VecDeque<_>>()
+            .into_iter()
+            .rev()
+            .take(50)
+            .collect();
+
+        // Track if we found a hook trigger followed by match count
+        let mut pending_trigger: Option<(HookType, String)> = None;
+
+        for line in lines.iter().rev() {
+            if let Some(log_event) = crate::filesystem::log_parser::parse_log_line(line, &session) {
+                match log_event {
+                    LogEvent::HookTriggered { hook_type, trigger } => {
+                        pending_trigger = Some((hook_type, trigger));
+                    }
+
+                    LogEvent::HooksMatched { count, query: _ } => {
+                        if let Some((hook_type, trigger)) = pending_trigger.take() {
+                            if count > 0 {
+                                // Record the hook execution
+                                let event = HookEvent {
+                                    session_id: session.clone(),
+                                    hook_type,
+                                    trigger: trigger.clone(),
+                                    count,
+                                    timestamp: chrono::Utc::now(),
+                                };
+
+                                tracing::debug!(
+                                    "Hook execution detected: {:?} triggered by {} ({} hooks)",
+                                    hook_type,
+                                    trigger,
+                                    count
+                                );
+
+                                self.recent_events.push_front(event);
+
+                                // Keep only last 100 events
+                                if self.recent_events.len() > 100 {
+                                    self.recent_events.pop_back();
+                                }
+                            }
+                        }
+                    }
+
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Render recent hook execution activity
+    fn render_recent_activity(&self) -> Element<'_, Message> {
+        if self.recent_events.is_empty() {
+            return container(
+                column![
+                    text("Recent Activity").size(20),
+                    text("No hook executions detected yet").size(14)
+                ]
+                .spacing(10)
+            )
+            .into();
+        }
+
+        let header = text(format!("Recent Activity ({} events)", self.recent_events.len())).size(20);
+
+        let events = column(
+            self.recent_events
+                .iter()
+                .take(10)
+                .map(|event| {
+                    text(format!(
+                        "🔹 {} - {} triggered by {} ({} hooks)",
+                        event.timestamp.format("%H:%M:%S"),
+                        event.hook_type.display_name(),
+                        event.trigger,
+                        event.count
+                    ))
+                    .size(14)
+                    .into()
+                })
+                .collect::<Vec<_>>()
+        )
+        .spacing(5);
+
+        container(
+            column![header, events]
+                .spacing(10)
+        )
+        .into()
+    }
+
     /// Render a section for a specific hook type
     fn render_hook_type(&self, hook_type: HookType) -> Element<'_, Message> {
         let hooks = self.hook_registry.get_hooks(hook_type);
@@ -173,4 +348,45 @@ impl ClaudeHookerApp {
         .padding(10)
         .into()
     }
+}
+
+/// Subscription for filesystem events using FSEvents API
+fn filesystem_events() -> Subscription<Message> {
+    use iced::subscription;
+
+    struct FSEventState {
+        watcher: Option<crate::filesystem::FilesystemWatcher>,
+    }
+
+    subscription::unfold(
+        std::any::TypeId::of::<FSEventState>(),
+        FSEventState { watcher: None },
+        |mut state| async move {
+            // Initialize watcher on first call
+            if state.watcher.is_none() {
+                match crate::filesystem::FilesystemWatcher::new() {
+                    Ok(watcher) => {
+                        tracing::info!("Filesystem watcher initialized");
+                        state.watcher = Some(watcher);
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to initialize filesystem watcher: {}", e);
+                        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                        return (Message::Tick, state);
+                    }
+                }
+            }
+
+            // Poll for filesystem events
+            if let Some(watcher) = &state.watcher {
+                if let Some(event) = watcher.try_next() {
+                    return (Message::FileSystemEvent(event), state);
+                }
+            }
+
+            // No events, sleep briefly to avoid busy-wait
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            (Message::Tick, state)
+        },
+    )
 }

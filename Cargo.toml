@@ -1,6 +1,69 @@
 [package]
 name = "claude-hooker"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+authors = ["Jesse McPherson <jesse.mcpherson@gusto.com>"]
+
+[lib]
+name = "claude_hooker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "claude-hooker"
+path = "src/main.rs"
 
 [dependencies]
+# UI Framework
+iced = { version = "0.12", features = ["tokio"] }
+
+# Async Runtime
+tokio = { version = "1.35", features = ["full"] }
+futures = "0.3"
+
+# Filesystem Watching
+notify = { version = "6.1", features = ["macos_fsevent"] }
+walkdir = "2.4"
+
+# macOS Integration
+accessibility-sys = "0.1"
+cocoa = "0.25"
+core-foundation = "0.9"
+core-foundation-sys = "0.8"
+objc = "0.2"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Logging & Error Handling
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1.0"
+thiserror = "1.0"
+
+# System Interaction
+sysinfo = "0.30"
+dirs = "5.0"
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1.10"
+lazy_static = "1.4"
+parking_lot = "0.12"
+
+[dev-dependencies]
+tempfile = "3.8"
+pretty_assertions = "1.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2

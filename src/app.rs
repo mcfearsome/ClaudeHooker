@@ -1,12 +1,16 @@
 use crate::filesystem::{FSEvent, log_parser::LogEvent};
-use crate::hooks::{HookRegistry, HookType, SessionId};
-use iced::{widget::{column, container, text, scrollable, row}, Application, Command, Element, Subscription, Theme};
+use crate::hooks::{ClaudeHookerConfig, HookId, HookRegistry, HookType, SessionId, SettingsModifier};
+use iced::{
+    widget::{checkbox, column, container, row, scrollable, text},
+    Application, Command, Element, Subscription, Theme,
+};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 /// Main application state
 pub struct ClaudeHookerApp {
     hook_registry: HookRegistry,
+    config: ClaudeHookerConfig,
     loading: bool,
     error: Option<String>,
     recent_events: VecDeque<HookEvent>,
@@ -28,7 +32,9 @@ pub struct HookEvent {
 #[derive(Debug, Clone)]
 pub enum Message {
     HooksLoaded(Result<HookRegistry, String>),
+    ConfigLoaded(Result<ClaudeHookerConfig, String>),
     FileSystemEvent(FSEvent),
+    ToggleHook(HookId),
     Tick,
 }
 
@@ -43,6 +49,7 @@ impl Application for ClaudeHookerApp {
 
         let app = Self {
             hook_registry: HookRegistry::default(),
+            config: ClaudeHookerConfig::default(),
             loading: true,
             error: None,
             recent_events: VecDeque::with_capacity(100),
@@ -50,8 +57,8 @@ impl Application for ClaudeHookerApp {
             session_positions: HashMap::new(),
         };
 
-        // Load hooks asynchronously
-        let load_command = Command::perform(
+        // Load hooks and config asynchronously
+        let load_hooks = Command::perform(
             async {
                 crate::hooks::parser::load_hooks()
                     .map_err(|e| e.to_string())
@@ -59,7 +66,15 @@ impl Application for ClaudeHookerApp {
             Message::HooksLoaded,
         );
 
-        (app, load_command)
+        let load_config = Command::perform(
+            async {
+                ClaudeHookerConfig::load()
+                    .map_err(|e| e.to_string())
+            },
+            Message::ConfigLoaded,
+        );
+
+        (app, Command::batch(vec![load_hooks, load_config]))
     }
 
     fn title(&self) -> String {
@@ -72,17 +87,82 @@ impl Application for ClaudeHookerApp {
                 self.loading = false;
                 match result {
                     Ok(registry) => {
+                        self.hook_registry = registry;
+
+                        // Apply enabled/disabled state from config
+                        self.apply_config_to_registry();
+
                         tracing::info!(
                             "Loaded {} hooks ({} enabled)",
-                            registry.total_count(),
-                            registry.enabled_count()
+                            self.hook_registry.total_count(),
+                            self.hook_registry.enabled_count()
                         );
-                        self.hook_registry = registry;
                         self.error = None;
                     }
                     Err(e) => {
                         tracing::error!("Failed to load hooks: {}", e);
                         self.error = Some(e);
+                    }
+                }
+            }
+
+            Message::ConfigLoaded(result) => {
+                match result {
+                    Ok(config) => {
+                        tracing::info!(
+                            "Loaded ClaudeHooker config ({} hooks disabled)",
+                            config.disabled_hooks.len()
+                        );
+                        self.config = config;
+                        // Re-apply config to any loaded hooks
+                        self.apply_config_to_registry();
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to load ClaudeHooker config: {}", e);
+                        // Not fatal, continue with default config
+                    }
+                }
+            }
+
+            Message::ToggleHook(hook_id) => {
+                let now_enabled = self.config.toggle_hook(&hook_id);
+
+                // Modify Claude Code's settings.json
+                let settings_result = if now_enabled {
+                    SettingsModifier::enable_hook(&hook_id)
+                } else {
+                    SettingsModifier::disable_hook(&hook_id)
+                };
+
+                // Save ClaudeHooker config
+                let config_result = self.config.save();
+
+                // Check results
+                match (settings_result, config_result) {
+                    (Ok(_), Ok(_)) => {
+                        tracing::info!(
+                            "Hook {} is now {} (settings.json updated)",
+                            hook_id.0,
+                            if now_enabled { "enabled" } else { "disabled" }
+                        );
+
+                        // Update hook registry
+                        self.apply_config_to_registry();
+
+                        // Reload hooks to reflect settings.json changes
+                        return Command::perform(
+                            async {
+                                crate::hooks::parser::load_hooks()
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::HooksLoaded,
+                        );
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        tracing::error!("Failed to toggle hook: {}", e);
+                        // Revert toggle
+                        self.config.toggle_hook(&hook_id);
+                        self.apply_config_to_registry();
                     }
                 }
             }
@@ -293,6 +373,13 @@ impl ClaudeHookerApp {
         }
     }
 
+    /// Apply ClaudeHooker config to hook registry (set enabled/disabled state)
+    fn apply_config_to_registry(&mut self) {
+        for hook in self.hook_registry.all_hooks_mut() {
+            hook.enabled = !self.config.is_hook_disabled(&hook.id);
+        }
+    }
+
     /// Render recent hook execution activity
     fn render_recent_activity(&self) -> Element<'_, Message> {
         if self.recent_events.is_empty() {
@@ -356,9 +443,16 @@ impl ClaudeHookerApp {
                     let name = hook.metadata.name.as_deref()
                         .unwrap_or("unknown");
 
-                    text(format!("  {} → {}", hook.matcher, name))
-                        .size(14)
-                        .into()
+                    let hook_id = hook.id.clone();
+
+                    row![
+                        checkbox("", hook.enabled)
+                            .on_toggle(move |_| Message::ToggleHook(hook_id.clone())),
+                        text(format!("{} → {}", hook.matcher, name))
+                            .size(14)
+                    ]
+                    .spacing(10)
+                    .into()
                 })
                 .collect::<Vec<_>>()
         )

@@ -109,6 +109,18 @@ impl HookRegistry {
         hooks
     }
 
+    /// Get all hooks as a mutable flat list
+    pub fn all_hooks_mut(&mut self) -> Vec<&mut Hook> {
+        let mut hooks = Vec::new();
+        hooks.extend(&mut self.session_start);
+        hooks.extend(&mut self.user_prompt_submit);
+        hooks.extend(&mut self.pre_tool_use);
+        hooks.extend(&mut self.post_tool_use);
+        hooks.extend(&mut self.stop);
+        hooks.extend(&mut self.subagent_stop);
+        hooks
+    }
+
     /// Find a hook by ID
     pub fn find_hook(&self, id: &HookId) -> Option<&Hook> {
         self.all_hooks().into_iter().find(|h| &h.id == id)

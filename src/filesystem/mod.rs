@@ -114,7 +114,7 @@ impl FilesystemWatcher {
         match event.kind {
             EventKind::Create(_) => {
                 if path.extension().is_some_and(|ext| ext == "txt") {
-                    let session_id = Self::extract_session_id(&path);
+                    let session_id = Self::extract_session_id(path.as_path());
                     debug!("New debug log detected: {} at {:?}", session_id, path);
                     FSEvent::NewDebugLog { session_id, path }
                 } else {
@@ -127,7 +127,7 @@ impl FilesystemWatcher {
                     debug!("Settings file modified: {:?}", path);
                     FSEvent::SettingsChanged { path }
                 } else if path.extension().is_some_and(|ext| ext == "txt") {
-                    let session_id = Self::extract_session_id(&path);
+                    let session_id = Self::extract_session_id(path.as_path());
                     FSEvent::DebugLogModified { session_id, path }
                 } else {
                     FSEvent::Other

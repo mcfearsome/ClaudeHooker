@@ -45,16 +45,16 @@ pub fn discover_active_sessions() -> Vec<(String, PathBuf)> {
         for entry in entries.flatten() {
             let path = entry.path();
 
-            // Look for session_*.log files
+            // Look for <uuid>.txt files (actual format of Claude Code debug logs)
             if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
-                if filename.starts_with("session_") && filename.ends_with(".log") {
-                    // Extract session ID from filename: session_<uuid>.log
-                    if let Some(session_id) = filename
-                        .strip_prefix("session_")
-                        .and_then(|s| s.strip_suffix(".log"))
-                    {
-                        tracing::info!("Discovered existing session: {}", session_id);
-                        sessions.push((session_id.to_string(), path));
+                if filename.ends_with(".txt") {
+                    // Extract session ID from filename: <uuid>.txt
+                    if let Some(session_id) = filename.strip_suffix(".txt") {
+                        // Validate it looks like a UUID or session ID
+                        if session_id.len() > 8 && session_id.contains('-') {
+                            tracing::info!("Discovered existing session: {}", session_id);
+                            sessions.push((session_id.to_string(), path));
+                        }
                     }
                 }
             }

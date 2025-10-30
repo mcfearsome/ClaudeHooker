@@ -208,60 +208,9 @@ impl TerminalDetector {
 
     /// Check if a directory is a project directory
     ///
-    /// Looks for common project indicators:
-    /// - `.claude/`, `CLAUDE.md`, `AGENTS.md` - Claude Code projects
-    /// - `.git/` - Git repositories
-    /// - `Cargo.toml` - Rust projects
-    /// - `package.json` - Node.js projects
-    /// - `pyproject.toml`, `setup.py` - Python projects
-    /// - `go.mod` - Go projects
-    /// - `pom.xml`, `build.gradle` - Java projects
-    /// - And more...
+    /// Re-exported from crate::project module
     pub fn has_claude_project(directory: &std::path::Path) -> bool {
-        Self::is_project_directory(directory)
-    }
-
-    /// Check if a directory appears to be a project directory
-    fn is_project_directory(directory: &std::path::Path) -> bool {
-        // Claude Code projects - check for multiple indicators
-        let claude_indicators = [
-            ".claude",      // Claude Code directory
-            "CLAUDE.md",    // Claude Code instructions
-            "AGENTS.md",    // Claude Code agent config
-        ];
-
-        for indicator in &claude_indicators {
-            if directory.join(indicator).exists() {
-                return true;
-            }
-        }
-
-        // Version control
-        if directory.join(".git").exists() {
-            return true;
-        }
-
-        // Language-specific project files
-        let project_files = [
-            "Cargo.toml",      // Rust
-            "package.json",    // Node.js
-            "pyproject.toml",  // Python (modern)
-            "setup.py",        // Python (legacy)
-            "go.mod",          // Go
-            "pom.xml",         // Java (Maven)
-            "build.gradle",    // Java (Gradle)
-            "Gemfile",         // Ruby
-            "composer.json",   // PHP
-            "mix.exs",         // Elixir
-        ];
-
-        for file in &project_files {
-            if directory.join(file).exists() {
-                return true;
-            }
-        }
-
-        false
+        crate::project::is_project_directory(directory)
     }
 }
 
@@ -293,42 +242,5 @@ mod tests {
         // Random directory likely doesn't have project markers
         let random = PathBuf::from("/tmp");
         assert!(!TerminalDetector::has_claude_project(&random));
-    }
-
-    #[test]
-    fn test_is_project_directory() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        // Create temporary directories for testing
-        let temp_dir = TempDir::new().unwrap();
-
-        // Test .git directory
-        let git_project = temp_dir.path().join("git_project");
-        fs::create_dir_all(git_project.join(".git")).unwrap();
-        assert!(TerminalDetector::is_project_directory(&git_project));
-
-        // Test Cargo.toml
-        let rust_project = temp_dir.path().join("rust_project");
-        fs::create_dir(&rust_project).unwrap();
-        fs::write(rust_project.join("Cargo.toml"), "").unwrap();
-        assert!(TerminalDetector::is_project_directory(&rust_project));
-
-        // Test package.json
-        let node_project = temp_dir.path().join("node_project");
-        fs::create_dir(&node_project).unwrap();
-        fs::write(node_project.join("package.json"), "").unwrap();
-        assert!(TerminalDetector::is_project_directory(&node_project));
-
-        // Test CLAUDE.md (Claude Code project without .claude directory)
-        let claude_project = temp_dir.path().join("claude_project");
-        fs::create_dir(&claude_project).unwrap();
-        fs::write(claude_project.join("CLAUDE.md"), "# Claude Instructions").unwrap();
-        assert!(TerminalDetector::is_project_directory(&claude_project));
-
-        // Test empty directory
-        let empty_dir = temp_dir.path().join("empty");
-        fs::create_dir(&empty_dir).unwrap();
-        assert!(!TerminalDetector::is_project_directory(&empty_dir));
     }
 }

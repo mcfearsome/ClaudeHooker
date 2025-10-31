@@ -1,5 +1,5 @@
 use crate::filesystem::{FSEvent, log_parser::LogEvent};
-use crate::hooks::{ClaudeHookerConfig, HookId, HookRegistry, HookType, SessionId, SettingsModifier};
+use crate::hooks::{ClaudeHookerConfig, HookId, HookRegistry, HookType, SessionId, SettingsModifier, HookStateRegistry, HookWrapper};
 use crate::terminal::{TerminalContext, TerminalDetector};
 use iced::{
     widget::{button, checkbox, column, container, row, scrollable, text},
@@ -22,6 +22,8 @@ pub struct ClaudeHookerApp {
     selected_event: Option<HookEvent>, // For log viewing
     dispatcher_installed: bool, // Whether project-local hooks dispatcher is set up
     show_installer_prompt: bool, // Whether to show installer UI
+    hook_state: Option<HookStateRegistry>, // State for wrapped hooks (dynamic enable/disable)
+    hooks_wrapped: bool, // Whether hooks are currently wrapped with dispatchers
 }
 
 /// Hook execution event for display
@@ -47,6 +49,10 @@ pub enum Message {
     InstallDispatcher,
     DispatcherInstallResult(Result<String, String>),
     DismissInstallerPrompt,
+    WrapHooks,
+    WrapHooksResult(Result<HookStateRegistry, String>),
+    RestoreOriginalHooks,
+    RestoreResult(Result<String, String>),
     Tick,
 }
 
@@ -70,6 +76,10 @@ impl Application for ClaudeHookerApp {
         // Check if project-local hooks dispatcher is installed
         let dispatcher_installed = Self::is_dispatcher_installed();
 
+        // Load hook state if hooks are wrapped
+        let hook_state = HookStateRegistry::load().ok();
+        let hooks_wrapped = hook_state.as_ref().map(|s| s.is_wrapped()).unwrap_or(false);
+
         let app = Self {
             hook_registry: HookRegistry::default(),
             config: ClaudeHookerConfig::default(),
@@ -83,6 +93,8 @@ impl Application for ClaudeHookerApp {
             selected_event: None,
             dispatcher_installed,
             show_installer_prompt: !dispatcher_installed, // Show prompt if not installed
+            hook_state,
+            hooks_wrapped,
         };
 
         // Load hooks and config asynchronously
@@ -153,44 +165,76 @@ impl Application for ClaudeHookerApp {
             }
 
             Message::ToggleHook(hook_id) => {
-                let now_enabled = self.config.toggle_hook(&hook_id);
+                // If hooks are wrapped, use dynamic enable/disable
+                if self.hooks_wrapped {
+                    if let Some(ref mut hook_state) = self.hook_state {
+                        let currently_enabled = hook_state.is_enabled(&hook_id);
+                        let now_enabled = !currently_enabled;
 
-                // Modify Claude Code's settings.json
-                let settings_result = if now_enabled {
-                    SettingsModifier::enable_hook(&hook_id)
-                } else {
-                    SettingsModifier::disable_hook(&hook_id)
-                };
+                        // Update hook state
+                        if let Err(e) = hook_state.set_enabled(&hook_id, now_enabled) {
+                            tracing::error!("Failed to set hook state: {}", e);
+                            self.error = Some(format!("❌ Failed to toggle hook: {}", e));
+                            return Command::none();
+                        }
 
-                // Save ClaudeHooker config
-                let config_result = self.config.save();
+                        // Save state to disk
+                        if let Err(e) = hook_state.save() {
+                            tracing::error!("Failed to save hook state: {}", e);
+                            self.error = Some(format!("❌ Failed to save state: {}", e));
+                            return Command::none();
+                        }
 
-                // Check results
-                match (settings_result, config_result) {
-                    (Ok(_), Ok(_)) => {
                         tracing::info!(
-                            "Hook {} is now {} (settings.json updated)",
+                            "Hook {} is now {} (dynamic - no restart needed)",
                             hook_id.0,
                             if now_enabled { "enabled" } else { "disabled" }
                         );
 
-                        // Update hook registry
+                        // Update UI immediately - no reload needed!
                         self.apply_config_to_registry();
-
-                        // Reload hooks to reflect settings.json changes
-                        return Command::perform(
-                            async {
-                                crate::hooks::parser::load_hooks()
-                                    .map_err(|e| e.to_string())
-                            },
-                            Message::HooksLoaded,
-                        );
                     }
-                    (Err(e), _) | (_, Err(e)) => {
-                        tracing::error!("Failed to toggle hook: {}", e);
-                        // Revert toggle
-                        self.config.toggle_hook(&hook_id);
-                        self.apply_config_to_registry();
+                } else {
+                    // Original mode: modify settings.json (requires restart)
+                    let now_enabled = self.config.toggle_hook(&hook_id);
+
+                    // Modify Claude Code's settings.json
+                    let settings_result = if now_enabled {
+                        SettingsModifier::enable_hook(&hook_id)
+                    } else {
+                        SettingsModifier::disable_hook(&hook_id)
+                    };
+
+                    // Save ClaudeHooker config
+                    let config_result = self.config.save();
+
+                    // Check results
+                    match (settings_result, config_result) {
+                        (Ok(_), Ok(_)) => {
+                            tracing::info!(
+                                "Hook {} is now {} (settings.json updated - restart required)",
+                                hook_id.0,
+                                if now_enabled { "enabled" } else { "disabled" }
+                            );
+
+                            // Update hook registry
+                            self.apply_config_to_registry();
+
+                            // Reload hooks to reflect settings.json changes
+                            return Command::perform(
+                                async {
+                                    crate::hooks::parser::load_hooks()
+                                        .map_err(|e| e.to_string())
+                                },
+                                Message::HooksLoaded,
+                            );
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            tracing::error!("Failed to toggle hook: {}", e);
+                            // Revert toggle
+                            self.config.toggle_hook(&hook_id);
+                            self.apply_config_to_registry();
+                        }
                     }
                 }
             }
@@ -286,6 +330,74 @@ impl Application for ClaudeHookerApp {
                 self.show_installer_prompt = false;
             }
 
+            Message::WrapHooks => {
+                tracing::info!("Wrapping hooks with ClaudeHooker dispatchers...");
+
+                let registry = self.hook_registry.clone();
+
+                // Run wrapping asynchronously
+                return Command::perform(
+                    async move {
+                        HookWrapper::wrap_hooks(&registry)
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::WrapHooksResult,
+                );
+            }
+
+            Message::WrapHooksResult(result) => {
+                match result {
+                    Ok(state_registry) => {
+                        tracing::info!("Hooks successfully wrapped");
+                        self.hook_state = Some(state_registry);
+                        self.hooks_wrapped = true;
+                        self.error = Some("✅ Hooks wrapped! Enable/disable now works instantly (no restart needed)".to_string());
+                    }
+                    Err(err) => {
+                        tracing::error!("Hook wrapping failed: {}", err);
+                        self.error = Some(format!("❌ Wrapping failed: {}", err));
+                    }
+                }
+            }
+
+            Message::RestoreOriginalHooks => {
+                tracing::info!("Restoring original hooks...");
+
+                // Run restore asynchronously
+                return Command::perform(
+                    async {
+                        HookWrapper::restore_original()
+                            .map(|_| "Original hooks restored! Restart Claude Code to apply.".to_string())
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::RestoreResult,
+                );
+            }
+
+            Message::RestoreResult(result) => {
+                match result {
+                    Ok(msg) => {
+                        tracing::info!("Hooks successfully restored");
+                        self.hook_state = None;
+                        self.hooks_wrapped = false;
+                        self.error = Some(msg);
+
+                        // Reload hooks from restored settings
+                        return Command::perform(
+                            async {
+                                crate::hooks::parser::load_hooks()
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::HooksLoaded,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!("Hook restoration failed: {}", err);
+                        self.error = Some(format!("❌ Restore failed: {}", err));
+                    }
+                }
+            }
+
             Message::Tick => {
                 // Periodic terminal detection happens in subscription
             }
@@ -353,16 +465,38 @@ impl Application for ClaudeHookerApp {
 
         // Main UI: Display hooks by type with recent activity
         let mut content_items = vec![
-            // Header
+            // Header with mode indicator and controls
             container(
-                row![
-                    text("ClaudeHooker").size(28),
-                    text(format!(
-                        " - {} hooks ({} enabled)",
-                        self.hook_registry.total_count(),
-                        self.hook_registry.enabled_count()
-                    ))
-                    .size(16)
+                column![
+                    row![
+                        text("ClaudeHooker").size(28),
+                        text(format!(
+                            " - {} hooks ({} enabled)",
+                            self.hook_registry.total_count(),
+                            self.hook_registry.enabled_count()
+                        ))
+                        .size(16)
+                    ]
+                    .spacing(10),
+
+                    // Mode control row
+                    row![
+                        text(if self.hooks_wrapped {
+                            "🔄 Mode: Dynamic (instant enable/disable)"
+                        } else {
+                            "⚙️  Mode: Original (restart required)"
+                        })
+                        .size(14),
+
+                        if self.hooks_wrapped {
+                            button(text("Restore Original").size(14))
+                                .on_press(Message::RestoreOriginalHooks)
+                        } else {
+                            button(text("Enable Dynamic Mode").size(14))
+                                .on_press(Message::WrapHooks)
+                        },
+                    ]
+                    .spacing(15)
                 ]
                 .spacing(10)
             )
@@ -511,7 +645,16 @@ impl ClaudeHookerApp {
     /// Apply ClaudeHooker config to hook registry (set enabled/disabled state)
     fn apply_config_to_registry(&mut self) {
         for hook in self.hook_registry.all_hooks_mut() {
-            hook.enabled = !self.config.is_hook_disabled(&hook.id);
+            if self.hooks_wrapped {
+                // Use hook state for wrapped mode (dynamic)
+                hook.enabled = self.hook_state
+                    .as_ref()
+                    .map(|state| state.is_enabled(&hook.id))
+                    .unwrap_or(true);
+            } else {
+                // Use config for original mode (requires restart)
+                hook.enabled = !self.config.is_hook_disabled(&hook.id);
+            }
         }
     }
 
